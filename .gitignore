@@ -1,0 +1,37 @@
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Weights (too large for git)
+weights/
+*.pt
+*.pth
+
+# Datasets
+datasets/SECOND/
+datasets/Landsat/
+
+# Results & checkpoints
+checkpoints/
+results/
+logs/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Misc
+*.log
+
+# Old figures
+Fig/SCD-SAM.png
