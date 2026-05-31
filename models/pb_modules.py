@@ -1,8 +1,8 @@
 """
-PB-SAM core modules:
-  - CoarsePriorHead: generates coarse change / boundary logits from shallow difference features
-  - PriorToDensePrompt: maps 1-ch logits to 256-ch dense prompt embeddings
-  - StructureRefinementDecoder: SAM-inspired promptable mask decoder for refined change/boundary
+PB-SAM core modules.
+
+The default arguments reproduce the current PB-SAM behavior. Lightweight
+arguments are used by the v1-v5 variants to reduce parameters and FLOPs.
 """
 
 import torch
@@ -10,118 +10,188 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-class CoarsePriorHead(nn.Module):
-    """
-    Lightweight head that takes shallow difference features and predicts
-    coarse change logits and coarse boundary logits (both 1-channel).
-    """
-    def __init__(self, in_channels):
+def _group_norm(num_channels, max_groups=8):
+    groups = min(max_groups, num_channels)
+    while num_channels % groups != 0 and groups > 1:
+        groups -= 1
+    return nn.GroupNorm(groups, num_channels)
+
+
+class DepthwiseSeparableConv(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size=3, padding=1):
         super().__init__()
-        mid = max(in_channels // 2, 32)
-        self.shared = nn.Sequential(
-            nn.Conv2d(in_channels, mid, 3, padding=1, bias=False),
-            nn.GroupNorm(8, mid),
+        self.block = nn.Sequential(
+            nn.Conv2d(in_channels, in_channels, kernel_size, padding=padding,
+                      groups=in_channels, bias=False),
+            _group_norm(in_channels),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(in_channels, out_channels, 1, bias=False),
+            _group_norm(out_channels),
             nn.SiLU(inplace=True),
         )
-        self.chg_head = nn.Conv2d(mid, 1, 1)
-        self.bd_head = nn.Conv2d(mid, 1, 1)
+
+    def forward(self, x):
+        return self.block(x)
+
+
+class FeatureAdapter(nn.Module):
+    """Lightweight adapter used when the auxiliary MOAT branch is removed."""
+
+    def __init__(self, channels):
+        super().__init__()
+        self.adapter = DepthwiseSeparableConv(channels, channels)
+
+    def forward(self, x):
+        return x + self.adapter(x)
+
+
+class CoarsePriorHead(nn.Module):
+    """
+    Predict coarse change and boundary logits from shallow difference features.
+
+    When lightweight=True, a depthwise separable shared stem and one joint
+    two-channel head are used for V2+ variants.
+    """
+
+    def __init__(self, in_channels, lightweight=False):
+        super().__init__()
+        self.lightweight = lightweight
+        if lightweight:
+            mid = max(in_channels // 4, 16)
+            self.shared = DepthwiseSeparableConv(in_channels, mid)
+            self.joint_head = nn.Conv2d(mid, 2, 1)
+        else:
+            mid = max(in_channels // 2, 32)
+            self.shared = nn.Sequential(
+                nn.Conv2d(in_channels, mid, 3, padding=1, bias=False),
+                _group_norm(mid),
+                nn.SiLU(inplace=True),
+            )
+            self.chg_head = nn.Conv2d(mid, 1, 1)
+            self.bd_head = nn.Conv2d(mid, 1, 1)
 
     def forward(self, diff_feat):
-        """
-        diff_feat: (B, C, H_s, W_s)  — shallow difference feature
-        Returns: L_chg (B,1,H_s,W_s), L_bd (B,1,H_s,W_s)  — logits (no sigmoid)
-        """
         x = self.shared(diff_feat)
+        if self.lightweight:
+            logits = self.joint_head(x)
+            return logits[:, 0:1], logits[:, 1:2]
         return self.chg_head(x), self.bd_head(x)
 
 
 class PriorToDensePrompt(nn.Module):
-    """
-    Maps a 1-channel logit map to a 256-channel dense prompt embedding
-    aligned with SAM image embedding spatial size.
-    """
-    def __init__(self, embed_dim=256):
+    """Map a 1-channel logit map to a dense prompt embedding."""
+
+    def __init__(self, embed_dim=256, lightweight=False):
         super().__init__()
-        self.proj = nn.Sequential(
-            nn.Conv2d(1, embed_dim // 4, 1, bias=False),
-            nn.GroupNorm(4, embed_dim // 4),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(embed_dim // 4, embed_dim, 1, bias=False),
-            nn.GroupNorm(8, embed_dim),
-        )
+        hidden = max(embed_dim // 4, 16)
+        if lightweight:
+            self.proj = nn.Sequential(
+                nn.Conv2d(1, hidden, 1, bias=False),
+                _group_norm(hidden, max_groups=4),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(hidden, hidden, 3, padding=1, groups=hidden, bias=False),
+                _group_norm(hidden, max_groups=4),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(hidden, embed_dim, 1, bias=False),
+                _group_norm(embed_dim),
+            )
+        else:
+            self.proj = nn.Sequential(
+                nn.Conv2d(1, hidden, 1, bias=False),
+                _group_norm(hidden, max_groups=4),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(hidden, embed_dim, 1, bias=False),
+                _group_norm(embed_dim),
+            )
 
     def forward(self, logit, target_size):
-        """
-        logit: (B, 1, H, W)
-        target_size: (H_e, W_e) — spatial size of SAM image embedding
-        Returns: (B, 256, H_e, W_e)
-        """
         x = F.interpolate(logit, size=target_size, mode='bilinear', align_corners=False)
         return self.proj(x)
 
 
 class StructureRefinementDecoder(nn.Module):
     """
-    Lightweight SAM-inspired promptable mask decoder.
-    Fuses bi-temporal image embeddings with dense prompts,
-    then progressively upsamples to produce refined change & boundary masks.
+    Prompt-conditioned structural decoder for refined change/boundary logits.
+
+    img_dim is the channel count of MobileSAM/TinyViT image embeddings.
+    embed_dim controls the decoder hidden width; v3+ uses 128 by default.
     """
-    def __init__(self, embed_dim=256):
+
+    def __init__(self, img_dim=256, embed_dim=256, prompt_dim=None, num_heads=None, lightweight=False):
         super().__init__()
-        # project concatenated bi-temporal embeddings to embed_dim
+        prompt_dim = prompt_dim or embed_dim
+        num_heads = num_heads or max(1, embed_dim // 32)
+
         self.img_proj = nn.Sequential(
-            nn.Conv2d(embed_dim * 2, embed_dim, 1, bias=False),
-            nn.GroupNorm(8, embed_dim),
+            nn.Conv2d(img_dim * 2, embed_dim, 1, bias=False),
+            _group_norm(embed_dim),
+            nn.GELU(),
+        )
+        self.prompt_proj = nn.Identity() if prompt_dim == embed_dim else nn.Sequential(
+            nn.Conv2d(prompt_dim, embed_dim, 1, bias=False),
+            _group_norm(embed_dim),
             nn.GELU(),
         )
 
-        # fuse image embedding with dense prompt
-        self.fuse = nn.Sequential(
-            nn.Conv2d(embed_dim * 2, embed_dim, 1, bias=False),
-            nn.GroupNorm(8, embed_dim),
-            nn.GELU(),
-            nn.Conv2d(embed_dim, embed_dim, 3, padding=1, bias=False),
-            nn.GroupNorm(8, embed_dim),
-            nn.GELU(),
-        )
+        if lightweight:
+            self.fuse = nn.Sequential(
+                nn.Conv2d(embed_dim * 2, embed_dim, 1, bias=False),
+                _group_norm(embed_dim),
+                nn.GELU(),
+                nn.Conv2d(embed_dim, embed_dim, 3, padding=1, groups=embed_dim, bias=False),
+                _group_norm(embed_dim),
+                nn.GELU(),
+                nn.Conv2d(embed_dim, embed_dim, 1, bias=False),
+                _group_norm(embed_dim),
+                nn.GELU(),
+            )
+        else:
+            self.fuse = nn.Sequential(
+                nn.Conv2d(embed_dim * 2, embed_dim, 1, bias=False),
+                _group_norm(embed_dim),
+                nn.GELU(),
+                nn.Conv2d(embed_dim, embed_dim, 3, padding=1, bias=False),
+                _group_norm(embed_dim),
+                nn.GELU(),
+            )
 
-        # lightweight self-attention at low resolution for global context
         self.attn_norm = nn.LayerNorm(embed_dim)
-        self.self_attn = nn.MultiheadAttention(embed_dim, 8, batch_first=True)
+        self.self_attn = nn.MultiheadAttention(embed_dim, num_heads, batch_first=True)
 
-        # progressive upsampling: 16 -> 32 -> 64 -> 128
-        self.up1 = _UpBlock(embed_dim, 128)
-        self.up2 = _UpBlock(128, 64)
-        self.up3 = _UpBlock(64, 32)
+        c1 = max(embed_dim // 2, 32)
+        c2 = max(embed_dim // 4, 16)
+        c3 = max(embed_dim // 8, 16)
+        self.up1 = _UpBlock(embed_dim, c1)
+        self.up2 = _UpBlock(c1, c2)
+        self.up3 = _UpBlock(c2, c3)
 
-        # dual output heads (at 128x128, bilinear to full resolution outside)
-        self.chg_out = nn.Sequential(nn.Conv2d(32, 16, 3, padding=1), nn.GELU(), nn.Conv2d(16, 1, 1))
-        self.bd_out  = nn.Sequential(nn.Conv2d(32, 16, 3, padding=1), nn.GELU(), nn.Conv2d(16, 1, 1))
+        head_ch = max(c3 // 2, 8)
+        self.chg_out = nn.Sequential(
+            nn.Conv2d(c3, head_ch, 3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(head_ch, 1, 1),
+        )
+        self.bd_out = nn.Sequential(
+            nn.Conv2d(c3, head_ch, 3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(head_ch, 1, 1),
+        )
 
     def forward(self, img_embed_a, img_embed_b, dense_prompt_chg, dense_prompt_bd, out_size):
-        """
-        img_embed_a/b : (B, 256, H_e, W_e)  — per-image TinyViT neck outputs (before check_channels)
-        dense_prompt_* : (B, 256, H_e, W_e)
-        out_size       : (H, W) target output spatial size
-        Returns: P_ref_chg (B,1,H,W), P_ref_bd (B,1,H,W) — logits
-        """
         img_feat = self.img_proj(torch.cat([img_embed_a, img_embed_b], dim=1))
-
         ref_chg = self._decode_one(img_feat, dense_prompt_chg, out_size)
-        ref_bd  = self._decode_one(img_feat, dense_prompt_bd, out_size)
-
+        ref_bd = self._decode_one(img_feat, dense_prompt_bd, out_size)
         return self.chg_out(ref_chg), self.bd_out(ref_bd)
 
     def _decode_one(self, img_feat, prompt, out_size):
-        B, C, H_e, W_e = img_feat.shape
+        b, c, h_e, w_e = img_feat.shape
+        prompt = self.prompt_proj(prompt)
         x = self.fuse(torch.cat([img_feat, prompt], dim=1))
 
-        # self-attention
-        tokens = x.flatten(2).permute(0, 2, 1)               # (B, N, C)
-        tokens = tokens + self.self_attn(self.attn_norm(tokens),
-                                         self.attn_norm(tokens),
-                                         self.attn_norm(tokens))[0]
-        x = tokens.permute(0, 2, 1).view(B, C, H_e, W_e)
+        tokens = x.flatten(2).permute(0, 2, 1)
+        norm_tokens = self.attn_norm(tokens)
+        tokens = tokens + self.self_attn(norm_tokens, norm_tokens, norm_tokens)[0]
+        x = tokens.permute(0, 2, 1).view(b, c, h_e, w_e)
 
         x = self.up1(x)
         x = self.up2(x)
@@ -136,7 +206,7 @@ class _UpBlock(nn.Module):
         super().__init__()
         self.up = nn.Sequential(
             nn.ConvTranspose2d(in_ch, out_ch, kernel_size=2, stride=2),
-            nn.GroupNorm(8, out_ch),
+            _group_norm(out_ch),
             nn.GELU(),
         )
 

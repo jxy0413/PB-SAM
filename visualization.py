@@ -16,6 +16,18 @@ DATA_NAME = 'SECOND'
 
 scale = ScaleInOutput(512)
 
+
+def str2bool(value):
+    if isinstance(value, bool):
+        return value
+    value = value.lower()
+    if value in ("yes", "true", "t", "1", "y"):
+        return True
+    if value in ("no", "false", "f", "0", "n"):
+        return False
+    raise argparse.ArgumentTypeError("Boolean value expected.")
+
+
 class PredOptions():
     def __init__(self):
         """Reset the class; indicates the class hasn't been initailized"""
@@ -114,9 +126,23 @@ if __name__ == '__main__':
     parser.add_argument("--input-size", type=int, default=512)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--learning-rate", type=float, default=0.00035)
-    parser.add_argument("--dual-label", type=bool, default=False)
-    parser.add_argument("--finetune", type=bool, default=True)
-    parser.add_argument("--use_pb", type=bool, default=True, help='use PB-SAM modules (True for PB_SAM, False for SAMNet)')
+    parser.add_argument("--dual-label", type=str2bool, default=False)
+    parser.add_argument("--finetune", type=str2bool, default=True)
+    parser.add_argument("--use_pb", type=str2bool, default=True, help='use PB-SAM modules (True for PB_SAM, False for SAMNet)')
+    parser.add_argument("--model-variant", type=str, default="v5",
+                        choices=["v0", "v1", "v2", "v3", "v4", "v5", "v6"])
+    parser.add_argument("--use-moat", type=str2bool, default=None)
+    parser.add_argument("--light-prior", type=str2bool, default=None)
+    parser.add_argument("--share-prompt-projection", type=str2bool, default=None)
+    parser.add_argument("--prompt-dim", type=int, default=None)
+    parser.add_argument("--refiner-dim", type=int, default=None)
+    parser.add_argument("--refiner-lightweight", type=str2bool, default=None)
+    parser.add_argument("--interaction-stride", type=int, default=None)
+    parser.add_argument("--depthwise-interaction", type=str2bool, default=None)
+    parser.add_argument("--semantic-decoder", type=str, default=None, choices=["afpn", "light"])
+    parser.add_argument("--light-head", type=str2bool, default=None)
+    parser.add_argument("--balanced-change-neck", type=str, default=None)
+    parser.add_argument("--light-change-neck", type=str, default=None)
     parser.add_argument('--test_dir', type=str, default='datasets/SECOND/val/', help='directory to test images')
     parser.add_argument('--pred_dir', type=str, default='results/SECOND_visualization/', help='directory to output masks')
     parser.add_argument('--pth_path', type=str, default=working_path + '/checkpoints/SECOND/best.pth', help='model checkpoint path')

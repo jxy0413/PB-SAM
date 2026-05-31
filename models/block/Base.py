@@ -27,6 +27,23 @@ class Conv1Relu(nn.Module):
         return x
 
 
+class DepthwiseSeparableConv3Relu(nn.Module):
+    def __init__(self, in_ch, out_ch, stride=1):
+        super(DepthwiseSeparableConv3Relu, self).__init__()
+        self.extract = nn.Sequential(
+            nn.Conv2d(in_ch, in_ch, (3, 3), padding=(1, 1), stride=(stride, stride),
+                      groups=in_ch, bias=False),
+            nn.BatchNorm2d(in_ch),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(in_ch, out_ch, (1, 1), bias=False),
+            nn.BatchNorm2d(out_ch),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x):
+        return self.extract(x)
+
+
 class BasicBlock(nn.Module):
     def __init__(self, in_channels, out_channels, stride=1):
         super(BasicBlock, self).__init__()

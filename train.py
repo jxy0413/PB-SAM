@@ -14,6 +14,18 @@ from torch.utils.data import DataLoader
 
 working_path = os.path.dirname(os.path.abspath(__file__))
 
+
+def str2bool(value):
+    if isinstance(value, bool):
+        return value
+    value = value.lower()
+    if value in ("yes", "true", "t", "1", "y"):
+        return True
+    if value in ("no", "false", "f", "0", "n"):
+        return False
+    raise argparse.ArgumentTypeError("Boolean value expected.")
+
+
 from utils.loss import (CrossEntropyLoss2d, weighted_BCE_logits, ChangeSimilarity,
                          StructureRefineLoss, SBTILoss)
 from utils.utils import accuracy, SCDD_eval_all, AverageMeter
@@ -73,6 +85,30 @@ def infer_start_epoch_from_ckpt(ckpt_path: str):
 
 def main(opt):
     net = ChangeDetection(opt).cuda()
+    teacher_model = None
+    if getattr(opt, 'teacher_ckpt', ''):
+        teacher_opt = copy.deepcopy(opt)
+        teacher_opt.model_variant = 'v0'
+        teacher_opt.use_moat = True
+        teacher_opt.light_prior = None
+        teacher_opt.share_prompt_projection = None
+        teacher_opt.prompt_dim = None
+        teacher_opt.refiner_dim = None
+        teacher_opt.refiner_lightweight = None
+        teacher_opt.interaction_stride = None
+        teacher_opt.depthwise_interaction = None
+        teacher_opt.semantic_decoder = 'afpn'
+        teacher_opt.light_head = None
+        teacher_opt.light_change_neck = False
+        teacher_opt.pretrain = ''
+        teacher_model = ChangeDetection(teacher_opt).cuda()
+        teacher_state = torch.load(opt.teacher_ckpt, map_location='cpu')
+        teacher_model.load_state_dict(teacher_state, strict=False)
+        teacher_model.eval()
+        for p in teacher_model.parameters():
+            p.requires_grad = False
+        print(f"Loaded distillation teacher from: {opt.teacher_ckpt}")
+
     start_epoch = 0
     resume_path = resolve_resume_path(opt.resume, args['chkpt_dir'])
     if resume_path:
@@ -93,11 +129,11 @@ def main(opt):
     optimizer = optim.SGD(filter(lambda p: p.requires_grad, net.parameters()), lr=args['lr'],
                           weight_decay=args['weight_decay'], momentum=args['momentum'], nesterov=True)
 
-    train(train_loader, net, criterion, optimizer, val_loader, opt, start_epoch)
+    train(train_loader, net, criterion, optimizer, val_loader, opt, start_epoch, teacher_model)
     writer.close()
     print('Training finished.')
 
-def train(train_loader, net, criterion, optimizer, val_loader, opt, start_epoch=0):
+def train(train_loader, net, criterion, optimizer, val_loader, opt, start_epoch=0, teacher_model=None):
     bestaccT = 0
     bestFscdV = 0.0
     bestloss = 1.0
@@ -113,6 +149,8 @@ def train(train_loader, net, criterion, optimizer, val_loader, opt, start_epoch=
     lambda_chg = getattr(opt, 'lambda_chg', 1.0)
     lambda_bd  = getattr(opt, 'lambda_bd', 1.0)
     lambda_sbti = getattr(opt, 'lambda_sbti', 0.5)
+    lambda_kd = getattr(opt, 'distill_weight', 0.0)
+    distill_temperature = getattr(opt, 'distill_temperature', 4.0)
 
     curr_epoch = start_epoch
     while True:
@@ -176,6 +214,7 @@ def train(train_loader, net, criterion, optimizer, val_loader, opt, start_epoch=
 
             loss_struct_val = 0.0
             loss_sbti_val = 0.0
+            loss_kd_val = 0.0
             if use_pb and len(outs) == 7:
                 loss_coarse_chg = criterion_struct(L_chg, change_gt)
                 loss_coarse_bd  = criterion_struct(L_bd, boundary_gt)
@@ -191,6 +230,26 @@ def train(train_loader, net, criterion, optimizer, val_loader, opt, start_epoch=
                 loss = loss + loss_struct + lambda_sbti * loss_sbti
                 loss_struct_val = loss_struct.item()
                 loss_sbti_val = loss_sbti.item()
+
+            if teacher_model is not None and lambda_kd > 0:
+                with torch.no_grad():
+                    teacher_outs = teacher_model(imgs_A, imgs_B)
+                    teacher_outs = scale.scale_output(teacher_outs)
+                    if len(teacher_outs) == 7:
+                        teacher_A, teacher_B, teacher_change = teacher_outs[:3]
+                    else:
+                        teacher_A, teacher_B, teacher_change = teacher_outs
+                t = distill_temperature
+                loss_kd_sem = (
+                    F.kl_div(F.log_softmax(outputs_A / t, dim=1),
+                             F.softmax(teacher_A / t, dim=1), reduction='batchmean') +
+                    F.kl_div(F.log_softmax(outputs_B / t, dim=1),
+                             F.softmax(teacher_B / t, dim=1), reduction='batchmean')
+                ) * (t * t)
+                loss_kd_chg = F.mse_loss(torch.sigmoid(out_change), torch.sigmoid(teacher_change))
+                loss_kd = loss_kd_sem + loss_kd_chg
+                loss = loss + lambda_kd * loss_kd
+                loss_kd_val = loss_kd.item()
 
             loss.backward()
             if ((i+1) % accumulate_iter) == 0:
@@ -222,15 +281,16 @@ def train(train_loader, net, criterion, optimizer, val_loader, opt, start_epoch=
             curr_time = time.time() - start
 
             if (i + 1) % args['print_freq'] == 0:
-                print('[epoch %d] [iter %d / %d %.1fs] [lr %f] [seg %.4f bn %.4f struct %.4f sbti %.4f acc %.2f]' % (
+                print('[epoch %d] [iter %d / %d %.1fs] [lr %f] [seg %.4f bn %.4f struct %.4f sbti %.4f kd %.4f acc %.2f]' % (
                     curr_epoch, i + 1, len(train_loader), curr_time, optimizer.param_groups[0]['lr'],
                     train_seg_loss.val, train_bn_loss.val,
-                    train_struct_loss.val, train_sbti_loss.val,
+                    train_struct_loss.val, train_sbti_loss.val, loss_kd_val,
                     acc_meter.val * 100))
                 writer.add_scalar('train seg_loss', train_seg_loss.val, running_iter)
                 writer.add_scalar('train sc_loss', train_sc_loss.val, running_iter)
                 writer.add_scalar('train struct_loss', train_struct_loss.val, running_iter)
                 writer.add_scalar('train sbti_loss', train_sbti_loss.val, running_iter)
+                writer.add_scalar('train kd_loss', loss_kd_val, running_iter)
                 writer.add_scalar('train accuracy', acc_meter.val, running_iter)
                 writer.add_scalar('lr', optimizer.param_groups[0]['lr'], running_iter)
 
@@ -353,12 +413,44 @@ if __name__ == '__main__':
     parser.add_argument("--input-size", type=int, default=512)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--learning-rate", type=float, default=0.00035)
-    parser.add_argument("--dual-label", type=bool, default=False)
-    parser.add_argument("--finetune", type=bool, default=True)
+    parser.add_argument("--dual-label", type=str2bool, default=False)
+    parser.add_argument("--finetune", type=str2bool, default=True)
     parser.add_argument("--resume", type=str, default="", help="checkpoint path or 'latest'")
 
     # PB-SAM config
-    parser.add_argument("--use-pb", type=bool, default=True)
+    parser.add_argument("--use-pb", type=str2bool, default=True)
+    parser.add_argument("--model-variant", type=str, default="v5",
+                        choices=["v0", "v1", "v2", "v3", "v4", "v5", "v6"],
+                        help="Paper configuration uses v5; v0 keeps the original heavier PB-SAM")
+    parser.add_argument("--use-moat", type=str2bool, default=None,
+                        help="Override MOAT usage. Default: True for v0, False for v1+")
+    parser.add_argument("--light-prior", type=str2bool, default=None,
+                        help="Override lightweight shared structural prior head")
+    parser.add_argument("--share-prompt-projection", type=str2bool, default=None,
+                        help="Override shared dense prompt projection")
+    parser.add_argument("--prompt-dim", type=int, default=None,
+                        help="Dense prompt channel dimension. Default: 256 for v0-v2, 128 for v3+")
+    parser.add_argument("--refiner-dim", type=int, default=None,
+                        help="Structural refiner hidden dimension. Default follows prompt dim")
+    parser.add_argument("--refiner-lightweight", type=str2bool, default=None,
+                        help="Use depthwise separable fusion in the structural refiner")
+    parser.add_argument("--interaction-stride", type=int, default=None,
+                        help="Run cross-temporal interaction at lower resolution. Default: 1 for v0-v3, 2 for v4+")
+    parser.add_argument("--depthwise-interaction", type=str2bool, default=None,
+                        help="Use depthwise local aggregation before low-resolution interaction")
+    parser.add_argument("--semantic-decoder", type=str, default=None, choices=["afpn", "light"],
+                        help="Semantic decoder type. Default: afpn for v0-v4, light for v5+")
+    parser.add_argument("--light-head", type=str2bool, default=None,
+                        help="Use depthwise separable FCN heads")
+    parser.add_argument("--balanced-change-neck", type=str, default=None,
+                        help="Use medium-width binary-change FPN. Default: True for v5+")
+    parser.add_argument("--light-change-neck", type=str, default=None,
+                        help="Also replace binary-change FPN with lightweight FPN")
+    parser.add_argument("--teacher-ckpt", type=str, default="",
+                        help="Optional V0 teacher checkpoint for PB-SAM-F distillation")
+    parser.add_argument("--distill-weight", type=float, default=0.0,
+                        help="Knowledge distillation loss weight. 0 disables distillation")
+    parser.add_argument("--distill-temperature", type=float, default=4.0)
     parser.add_argument("--lambda-chg", type=float, default=1.0)
     parser.add_argument("--lambda-bd", type=float, default=1.0)
     parser.add_argument("--lambda-sbti", type=float, default=0.5)
